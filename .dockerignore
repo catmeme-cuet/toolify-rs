@@ -1,0 +1,10 @@
+.git
+.github
+.env
+.env.*
+config.yaml
+config.*.local.yaml
+target
+artifacts
+__pycache__
+*.log

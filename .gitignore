@@ -1,0 +1,14 @@
+/target/
+/dist/
+/artifacts/
+.env
+.env.*
+!.env.example
+config.yaml
+config.*.local.yaml
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+.idea/
+.vscode/

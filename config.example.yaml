@@ -1,0 +1,38 @@
+# 复制为 config.yaml, 使用真实凭证替换占位值. 本地配置已被 .gitignore 排除.
+server:
+  host: "0.0.0.0"
+  port: 8000
+  timeout: 180
+  upstream_retry_attempts: 3
+  upstream_retry_base_delay: 0.5
+
+upstream_services:
+  - name: "openai"
+    base_url: "https://api.openai.com/v1"
+    api_key: "replace-with-upstream-api-key"
+    is_default: true
+    models:
+      - "gpt-4o-mini"
+  # 别名支持随机分配到多个实际模型, 也可以跨服务配置.
+  # - name: "other"
+  #   base_url: "https://example.com/v1"
+  #   api_key: "replace-with-another-key"
+  #   models:
+  #     - "fast:actual-model-a"
+  #     - "fast:actual-model-b"
+
+client_authentication:
+  allowed_keys:
+    - "replace-with-client-api-key"
+
+features:
+  enable_function_calling: true
+  log_level: "INFO"
+  convert_developer_to_system: true
+  key_passthrough: false
+  model_passthrough: false
+  stream_tool_calls: true
+  enable_fc_error_retry: false
+  fc_error_retry_max_attempts: 3
+  # prompt_template 必须包含 {tools_list} 和 {trigger_signal}.
+  # fc_error_retry_prompt_template 必须包含 {error_details} 和 {original_response}.

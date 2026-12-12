@@ -1,0 +1,8 @@
+Toolify-rs is a Rust rewrite and derivative of Toolify.
+Original project: https://github.com/funnycups/Toolify
+Original author: Copyright (C) 2025 FunnyCups (https://github.com/funnycups)
+Reference commit: d2dc09066f20351f090f85e4bd3d6772d55fccfd
+Rust rewrite: catmeme-cuet and contributors
+License: GPL-3.0-or-later. See LICENSE.
+Changes: Python/FastAPI implementation replaced with Rust/Axum; configuration,
+XML tool-call protocol and OpenAI-compatible endpoints preserved and adapted.
