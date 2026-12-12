@@ -1,0 +1,219 @@
+name: Rust CI and GHCR
+on:
+  push:
+    branches: [main, dev, 'feat/**', 'fix/**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  lockfile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Verify locked dependencies and committed formatting
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 > /dev/null
+          cargo fmt --all -- --check
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+  verify:
+    needs: lockfile
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: cargo-lock
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ matrix.arch }}-1.93.1-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('src/**') }}
+          restore-keys: |
+            rust-${{ runner.os }}-${{ matrix.arch }}-1.93.1-${{ hashFiles('Cargo.lock') }}-
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Unit tests and release binary
+        run: |
+          cargo test --release --locked
+          cargo build --release --locked
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+      - name: HTTP and SSE protocol tests
+        run: python3 tests/http_smoke.py
+      - name: Validate example configuration
+        run: target/release/toolify-rs --config config.example.yaml --check-config
+      - name: Package release binary
+        run: |
+          mkdir -p dist/linux-${{ matrix.arch }}
+          cp target/release/toolify-rs dist/linux-${{ matrix.arch }}/toolify-rs
+          cp LICENSE NOTICE config.example.yaml dist/linux-${{ matrix.arch }}/
+          tar -C dist/linux-${{ matrix.arch }} -czf dist/toolify-rs-linux-${{ matrix.arch }}.tar.gz .
+          (cd dist && sha256sum toolify-rs-linux-${{ matrix.arch }}.tar.gz > SHA256SUMS-${{ matrix.arch }})
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/linux-${{ matrix.arch }}/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: archive-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS-*
+          if-no-files-found: error
+  image:
+    needs: verify
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: linux-*
+          path: dist
+      - uses: docker/setup-qemu-action@v4.4.0
+      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image tags
+        id: image
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          image="ghcr.io/${REPOSITORY,,}"
+          {
+            echo 'tags<<EOF'
+            echo "$image:sha-${GITHUB_SHA}"
+            echo "$image:run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            if [ "$REF_TYPE" = tag ]; then echo "$image:$REF_NAME"; fi
+            if [ "$REF_NAME" = main ]; then echo "$image:latest"; fi
+            echo 'EOF'
+            echo "name=$image"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build and push verified native binaries
+        id: build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.image.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=GPL-3.0-or-later
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,mode=max,scope=runtime
+      - name: Check published image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE@$DIGEST"
+          docker run --rm "$IMAGE@$DIGEST" --version
+          printf 'Image: `%s@%s`\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+  docker-archive:
+    needs: [verify, image]
+    permissions:
+      contents: read
+      packages: read
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/linux-${{ matrix.arch }}
+      - name: Build and export public Docker archive
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          image="ghcr.io/${REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+          docker pull "$image:$RELEASE_VERSION"
+          docker tag "$image:$RELEASE_VERSION" "toolify-rs:$RELEASE_VERSION-$ARCH"
+          docker image inspect "$image:$RELEASE_VERSION" --format '{{json .RepoDigests}}' > "DIGEST-docker-$ARCH.json"
+          docker run --rm "toolify-rs:$RELEASE_VERSION-$ARCH" --version
+          docker run --rm -v "$PWD/config.example.yaml:/app/config.yaml:ro" "toolify-rs:$RELEASE_VERSION-$ARCH" --config /app/config.yaml --check-config
+          docker save "toolify-rs:$RELEASE_VERSION-$ARCH" | gzip > "toolify-rs-docker-linux-$ARCH.tar.gz"
+          sha256sum "toolify-rs-docker-linux-$ARCH.tar.gz" > "SHA256SUMS-docker-$ARCH"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: docker-${{ matrix.arch }}
+          path: |
+            toolify-rs-docker-*.tar.gz
+            SHA256SUMS-docker-*
+            DIGEST-docker-*.json
+          if-no-files-found: error
+  release:
+    needs: [verify, docker-archive, image]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: archive-*
+          path: release
+          merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: docker-*
+          path: release
+          merge-multiple: true
+      - name: Publish binary and Docker archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_VERSION" --verify-tag --title "Toolify-rs $RELEASE_VERSION" --generate-notes release/*

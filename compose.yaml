@@ -1,0 +1,13 @@
+services:
+  toolify:
+    image: ghcr.io/catmeme-cuet/toolify-rs:latest
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
