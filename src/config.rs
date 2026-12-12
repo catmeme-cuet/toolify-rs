@@ -97,8 +97,12 @@ impl Default for Features {
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
-        let source = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read configuration file '{}': {e}", path.display()))?;
+        let source = std::fs::read_to_string(path).map_err(|e| {
+            format!(
+                "Failed to read configuration file '{}': {e}",
+                path.display()
+            )
+        })?;
         Self::from_yaml(&source)
     }
 
@@ -134,7 +138,9 @@ impl Config {
         if !["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL", "DISABLED"]
             .contains(&self.features.log_level.as_str())
         {
-            return Err("log_level must be DEBUG, INFO, WARNING, ERROR, CRITICAL, or DISABLED".into());
+            return Err(
+                "log_level must be DEBUG, INFO, WARNING, ERROR, CRITICAL, or DISABLED".into(),
+            );
         }
         validate_template(
             self.features.prompt_template.as_deref(),
@@ -150,9 +156,18 @@ impl Config {
             return Err("upstream_services cannot be empty".into());
         }
         // 默认服务的数量限制与上游一致, 包括 model_passthrough 模式.
-        match self.upstream_services.iter().filter(|s| s.is_default).count() {
-            0 => return Err("Must have at least one default upstream service (is_default: true)".into()),
-            1 => {},
+        match self
+            .upstream_services
+            .iter()
+            .filter(|s| s.is_default)
+            .count()
+        {
+            0 => {
+                return Err(
+                    "Must have at least one default upstream service (is_default: true)".into(),
+                )
+            }
+            1 => {}
             _ => return Err("Only one upstream service can be marked as default".into()),
         }
         if self.features.model_passthrough
@@ -171,19 +186,39 @@ impl Config {
             if !services.insert(service.name.clone()) {
                 return Err(format!("Duplicate service name: {}", service.name));
             }
-            if !service.base_url.starts_with("http://") && !service.base_url.starts_with("https://") {
-                return Err(format!("Service '{}': base_url must start with http:// or https://", service.name));
+            if !service.base_url.starts_with("http://") && !service.base_url.starts_with("https://")
+            {
+                return Err(format!(
+                    "Service '{}': base_url must start with http:// or https://",
+                    service.name
+                ));
             }
             service.base_url = service.base_url.trim_end_matches('/').to_owned();
-            let authority = service.base_url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-            if authority.is_empty() || authority.starts_with('/') || authority.chars().any(char::is_whitespace) {
-                return Err(format!("Service '{}': base_url must contain a host", service.name));
+            let authority = service
+                .base_url
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or("");
+            if authority.is_empty()
+                || authority.starts_with('/')
+                || authority.chars().any(char::is_whitespace)
+            {
+                return Err(format!(
+                    "Service '{}': base_url must contain a host",
+                    service.name
+                ));
             }
             if service.api_key.trim().is_empty() {
-                return Err(format!("Service '{}': api_key cannot be empty", service.name));
+                return Err(format!(
+                    "Service '{}': api_key cannot be empty",
+                    service.name
+                ));
             }
             if !self.features.model_passthrough && service.models.is_empty() {
-                return Err(format!("Service '{}' must have at least one model when model_passthrough is disabled", service.name));
+                return Err(format!(
+                    "Service '{}' must have at least one model when model_passthrough is disabled",
+                    service.name
+                ));
             }
             for model in &service.models {
                 if model.trim().is_empty() {
@@ -194,7 +229,9 @@ impl Config {
                 }
                 if let Some((alias, real)) = model.split_once(':') {
                     if alias.trim().is_empty() || real.trim().is_empty() {
-                        return Err(format!("Invalid alias format in '{model}'. Both parts must not be empty."));
+                        return Err(format!(
+                            "Invalid alias format in '{model}'. Both parts must not be empty."
+                        ));
                     }
                     aliases.insert(alias.to_owned());
                 } else {
@@ -206,7 +243,11 @@ impl Config {
             return Err(format!("Alias name '{conflict}' conflicts with model name"));
         }
         if self.client_authentication.allowed_keys.is_empty()
-            || self.client_authentication.allowed_keys.iter().any(|k| k.trim().is_empty())
+            || self
+                .client_authentication
+                .allowed_keys
+                .iter()
+                .any(|k| k.trim().is_empty())
         {
             return Err("allowed_keys cannot be empty and must contain non-empty API keys".into());
         }
@@ -217,7 +258,10 @@ impl Config {
     /// 未匹配的含冒号名称仍按上游行为去掉第一个冒号前的部分.
     pub fn route(&self, model: &str) -> Result<(&Upstream, String), String> {
         if self.features.model_passthrough {
-            let service = self.upstream_services.iter().find(|s| s.name == "openai")
+            let service = self
+                .upstream_services
+                .iter()
+                .find(|s| s.name == "openai")
                 .ok_or("model_passthrough requires an upstream service named 'openai'")?;
             return checked_route(service, model);
         }
@@ -226,26 +270,43 @@ impl Config {
                 return checked_route(service, actual_model(entry));
             }
         }
-        let candidates: Vec<_> = self.upstream_services.iter().flat_map(|service| {
-            service.models.iter().filter_map(move |entry| {
-                entry.split_once(':').filter(|(alias, _)| *alias == model)
-                    .map(|(_, real)| (service, real))
+        let candidates: Vec<_> = self
+            .upstream_services
+            .iter()
+            .flat_map(|service| {
+                service.models.iter().filter_map(move |entry| {
+                    entry
+                        .split_once(':')
+                        .filter(|(alias, _)| *alias == model)
+                        .map(|(_, real)| (service, real))
+                })
             })
-        }).collect();
+            .collect();
         if !candidates.is_empty() {
             let (service, real) = candidates[rand::rng().random_range(0..candidates.len())];
             return checked_route(service, real);
         }
-        let service = self.upstream_services.iter().find(|s| s.is_default)
+        let service = self
+            .upstream_services
+            .iter()
+            .find(|s| s.is_default)
             .ok_or("No default service configured")?;
         checked_route(service, actual_model(model))
     }
 
     /// 返回去重且排序的可见模型名, alias:real 只展示 alias.
     pub fn models(&self) -> Vec<String> {
-        self.upstream_services.iter().flat_map(|s| &s.models)
-            .map(|m| m.split_once(':').map_or(m.as_str(), |(alias, _)| alias).to_owned())
-            .collect::<BTreeSet<_>>().into_iter().collect()
+        self.upstream_services
+            .iter()
+            .flat_map(|s| &s.models)
+            .map(|m| {
+                m.split_once(':')
+                    .map_or(m.as_str(), |(alias, _)| alias)
+                    .to_owned()
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 }
 
@@ -263,7 +324,10 @@ fn checked_route<'a>(service: &'a Upstream, model: &str) -> Result<(&'a Upstream
 fn validate_template(template: Option<&str>, name: &str, required: &[&str]) -> Result<(), String> {
     if let Some(template) = template.filter(|s| !s.is_empty()) {
         if required.iter().any(|token| !template.contains(token)) {
-            return Err(format!("{name} must contain {} placeholders", required.join(" and ")));
+            return Err(format!(
+                "{name} must contain {} placeholders",
+                required.join(" and ")
+            ));
         }
     }
     Ok(())
@@ -275,13 +339,17 @@ fn expand_values(value: &mut serde_yaml::Value) -> Result<(), String> {
             *text = expand_env_with(text, |name| std::env::var(name).map_err(|_| ()))?;
         }
         serde_yaml::Value::Sequence(items) => {
-            for item in items { expand_values(item)?; }
+            for item in items {
+                expand_values(item)?;
+            }
         }
         serde_yaml::Value::Mapping(map) => {
-            for value in map.values_mut() { expand_values(value)?; }
+            for value in map.values_mut() {
+                expand_values(value)?;
+            }
         }
         serde_yaml::Value::Tagged(tagged) => expand_values(&mut tagged.value)?,
-        _ => {},
+        _ => {}
     }
     Ok(())
 }
@@ -300,11 +368,14 @@ fn expand_env_with(
             return Ok(result);
         };
         let name = &suffix[..end];
-        let valid = !name.is_empty() && name.bytes().enumerate().all(|(i, c)| {
-            c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
-        });
+        let valid = !name.is_empty()
+            && name.bytes().enumerate().all(|(i, c)| {
+                c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
+            });
         if valid {
-            result.push_str(&lookup(name).map_err(|_| format!("Environment variable '{name}' is not set or is not valid Unicode"))?);
+            result.push_str(&lookup(name).map_err(|_| {
+                format!("Environment variable '{name}' is not set or is not valid Unicode")
+            })?);
         } else {
             result.push_str(&rest[start..start + 2 + end + 1]);
         }
@@ -336,7 +407,10 @@ mod tests {
         assert!(!config.features.model_passthrough);
         assert_eq!(config.features.fc_error_retry_max_attempts, 3);
         assert_eq!(config.features.log_level, "INFO");
-        assert_eq!(config.upstream_services[0].base_url, "https://example.com/v1");
+        assert_eq!(
+            config.upstream_services[0].base_url,
+            "https://example.com/v1"
+        );
         assert_eq!(config.models(), vec!["a", "z"]);
     }
 
@@ -366,7 +440,10 @@ mod tests {
     fn rejects_missing_default_duplicates_and_alias_conflicts() {
         assert!(Config::from_yaml(&BASE.replace("is_default: true", "is_default: false")).is_err());
         assert!(Config::from_yaml(&BASE.replace("[z, 'a:real-1', 'a:real-2']", "[z, z]")).is_err());
-        assert!(Config::from_yaml(&BASE.replace("[z, 'a:real-1', 'a:real-2']", "[a, 'a:real']")).is_err());
+        assert!(
+            Config::from_yaml(&BASE.replace("[z, 'a:real-1', 'a:real-2']", "[a, 'a:real']"))
+                .is_err()
+        );
         assert!(Config::from_yaml(&BASE.replace("[z, 'a:real-1', 'a:real-2']", "['a:']")).is_err());
         let mut config = Config::from_yaml(BASE).unwrap();
         let mut duplicate = config.upstream_services[0].clone();
@@ -387,11 +464,17 @@ mod tests {
             "features:\n  prompt_template: '{tools_list}'\n",
             "features:\n  fc_error_retry_prompt_template: '{error_details}'\n",
         ] {
-            assert!(Config::from_yaml(&(BASE.to_owned() + suffix)).is_err(), "{suffix}");
+            assert!(
+                Config::from_yaml(&(BASE.to_owned() + suffix)).is_err(),
+                "{suffix}"
+            );
         }
-        assert!(Config::from_yaml(&BASE.replace("allowed_keys: [client]", "allowed_keys: []")).is_err());
+        assert!(
+            Config::from_yaml(&BASE.replace("allowed_keys: [client]", "allowed_keys: []")).is_err()
+        );
         assert!(Config::from_yaml(&BASE.replace("api_key: secret", "api_key: ' '")).is_err());
-        let config = Config::from_yaml(&(BASE.to_owned() + "features:\n  log_level: debug\n")).unwrap();
+        let config =
+            Config::from_yaml(&(BASE.to_owned() + "features:\n  log_level: debug\n")).unwrap();
         assert_eq!(config.features.log_level, "DEBUG");
     }
 
@@ -400,9 +483,13 @@ mod tests {
         let result = expand_env_with("${KEY}|{tools_list}|${KEY}", |name| {
             assert_eq!(name, "KEY");
             Ok("a: #\n${OTHER}".into())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(result, "a: #\n${OTHER}|{tools_list}|a: #\n${OTHER}");
         assert!(expand_env_with("${MISSING}", |_| Err(())).is_err());
-        assert_eq!(expand_env_with("${not-valid}", |_| panic!()).unwrap(), "${not-valid}");
+        assert_eq!(
+            expand_env_with("${not-valid}", |_| panic!()).unwrap(),
+            "${not-valid}"
+        );
     }
 }

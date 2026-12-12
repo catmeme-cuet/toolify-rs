@@ -23,6 +23,16 @@ docker run -d --name toolify-rs --restart unless-stopped \
 
 也可以下载仓库的 `compose.yaml`, 在同一目录准备 `config.yaml` 后执行 `docker compose up -d`. 服务默认监听 `0.0.0.0:8000`. 镜像以 UID/GID `65532` 运行, 挂载的配置文件必须允许该用户读取. 示例配置只包含占位值, 不包含可用凭证. 请勿把真实配置提交到 Git.
 
+如果 GHCR Package 尚未开放匿名拉取, 可从 [GitHub Releases](https://github.com/catmeme-cuet/toolify-rs/releases) 公开下载 `toolify-rs-docker-linux-amd64.tar.gz` 或 `toolify-rs-docker-linux-arm64.tar.gz`, 校验同目录 SHA-256 后加载:
+
+```bash
+sha256sum -c SHA256SUMS-docker-amd64
+docker load -i toolify-rs-docker-linux-amd64.tar.gz
+# 将上方 docker run 示例的镜像名改为 toolify-rs:v0.1.0-amd64.
+```
+
+GHCR 镜像包的可见性独立于仓库, 账号持有人需在 [Package settings](https://github.com/users/catmeme-cuet/packages/container/toolify-rs/settings) 中设为 Public. Release 中的 Docker 归档由对应版本的 GHCR 镜像导出, 附带原始 digest, 无需 GitHub 账号即可下载. Linux 二进制由 Ubuntu 24.04 构建, 需要兼容的 glibc; Docker 镜像包含匹配的运行环境.
+
 ```bash
 curl http://localhost:8000/healthz
 curl http://localhost:8000/v1/models \
@@ -37,7 +47,7 @@ OpenAI SDK 的 `base_url` 设置为 `http://你的服务器:8000/v1`, `api_key` 
 
 ## 配置与迁移
 
-配置结构沿用上游 YAML, 详见 [config.example.yaml](config.example.yaml). 迁移时将原 `config.yaml` 挂载到 `/app/config.yaml`, 并先执行配置校验:
+配置结构沿用上游 YAML, 详见 [config.example.yaml](config.example.yaml). 字符串值支持 `${ENV_VAR}` 单遍环境变量展开, 未设置变量会在启动时报错; Docker 用户可通过 `--env` 传入变量. 迁移时将原 `config.yaml` 挂载到 `/app/config.yaml`, 并先执行配置校验:
 
 ```bash
 docker run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" \
@@ -48,13 +58,13 @@ docker run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" \
 
 `features.stream_tool_calls` 默认开启, 模型输出的参数会转换成 OpenAI `delta.tool_calls` 片段. 开启 `enable_fc_error_retry` 或关闭 `stream_tool_calls` 时, 服务先缓冲并校验完整响应, 再发送 SSE. 这会延迟首个响应片段. 在增量模式中, 无效工具调用通过 SSE `error` 事件数据报告; 已发送的参数不能撤回. 非流式和缓冲模式将解析错误返回为 HTTP 502. 连接错误与超时使用 `server.upstream_retry_attempts` 重试, 已开始的流不会重放.
 
-上游有效 `usage` 字段优先保留. 缺失项使用 tiktoken BPE 估算, 包含 `reasoning_content`; 未知模型默认 `o200k_base`. 图片 token, 厂商私有分词和重试产生的总计费量无法据此精确计算. SSE 中仅在 `stream_options.include_usage: true` 时返回 usage 分块.
+上游有效 `usage` 字段优先保留, 包括有效的零值. 缺失项使用 tiktoken BPE 估算, 包含 `reasoning_content`; 未知模型默认 `o200k_base`. 图片 token, 厂商私有分词和重试产生的总计费量无法据此精确计算. SSE 中仅在 `stream_options.include_usage: true` 时返回 usage 分块. 开启函数格式重试时要求 `n=1`, 避免多 choice 的错误纠正覆盖其它候选结果. `server.empty_response_retry` 作为原示例兼容字段读取, 不触发额外空响应重试.
 
 请求体上限为 4 MiB, 上游响应或单次 SSE 数据总量上限为 16 MiB. 健康检查 `/` 和 `/healthz` 无需认证, 不暴露凭证. API 端点需要 Bearer 认证. 日志不记录密钥或完整对话.
 
 ## 云端构建
 
-所有 Rust 编译, 单元测试, Clippy, HTTP/SSE 回归测试和 Docker 发布均由 [GitHub Actions](https://github.com/catmeme-cuet/toolify-rs/actions) 执行, 通过 [cloudbuild skill](https://github.com/catmeme-cuet/toolify-rs/blob/main/.github/workflows/build.yml) 的 GitHub Actions 流程交付. 本次重写没有在本地执行 Rust 编译.
+所有 Rust 编译, 单元测试, Clippy, HTTP/SSE 回归测试和 Docker 发布均由 [GitHub Actions](https://github.com/catmeme-cuet/toolify-rs/actions) 执行, 发布流程见 [build.yml](.github/workflows/build.yml). 本次重写没有在本地执行 Rust 编译.
 
 CI 在原生 amd64 和 arm64 Runner 上构建, 将通过测试的二进制直接装入多架构镜像, 避免 QEMU 下编译 Rust. `Cargo.lock` 和固定 Rust 工具链随代码提交. 普通分支和 PR 运行验证, `main` 和版本标签在验证成功后发布 GHCR 镜像. Actions Artifacts 包含 Linux 二进制压缩包和 SHA-256 清单.
 

@@ -3,6 +3,7 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY dist/linux-${TARGETARCH}/toolify-rs /usr/local/bin/toolify-rs
 RUN chmod 755 /usr/local/bin/toolify-rs
+COPY LICENSE NOTICE /usr/share/doc/toolify-rs/
 WORKDIR /app
 USER 65532:65532
 EXPOSE 8000

@@ -80,9 +80,12 @@ impl JsonObject {
                 }
                 let p = self.prefix.trim();
                 if !p.is_empty() {
-                    let header = p.strip_prefix("```")
-                        .ok_or("invalid JSON markdown fence")?;
-                    if !header.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                    let header = p.strip_prefix("```").ok_or("invalid JSON markdown fence")?;
+                    if !header
+                        .trim()
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    {
                         return Err("invalid JSON markdown fence".into());
                     }
                     self.fenced = true;
@@ -133,8 +136,8 @@ impl JsonObject {
         if !(tail.is_empty() || self.fenced && tail == "```") {
             return Err("unexpected text after JSON object".into());
         }
-        let value: Value = serde_json::from_str(&self.raw)
-            .map_err(|e| format!("invalid args_json: {e}"))?;
+        let value: Value =
+            serde_json::from_str(&self.raw).map_err(|e| format!("invalid args_json: {e}"))?;
         if !value.is_object() {
             return Err("args_json must contain a JSON object".into());
         }
@@ -145,9 +148,18 @@ impl JsonObject {
 impl StreamParser {
     pub fn new(trigger: &str) -> Self {
         Self {
-            trigger: trigger.into(), phase: Phase::Content, buffer: String::new(),
-            think_depth: 0, xml_think_depth: 0, stack: Vec::new(), cdata: false,
-            call: None, scalar: String::new(), count: 0, error: None, finished: false,
+            trigger: trigger.into(),
+            phase: Phase::Content,
+            buffer: String::new(),
+            think_depth: 0,
+            xml_think_depth: 0,
+            stack: Vec::new(),
+            cdata: false,
+            call: None,
+            scalar: String::new(),
+            count: 0,
+            error: None,
+            finished: false,
         }
     }
 
@@ -189,8 +201,13 @@ impl StreamParser {
             }
             Phase::Done => Ok(events),
             Phase::AwaitRoot => Err("trigger found without a function_calls element".into()),
-            Phase::Xml => Err(format!("truncated XML, unclosed element: {}",
-                self.stack.last().map(String::as_str).unwrap_or("function_calls"))),
+            Phase::Xml => Err(format!(
+                "truncated XML, unclosed element: {}",
+                self.stack
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("function_calls")
+            )),
         };
         self.finished = true;
         if let Err(error) = &result {
@@ -211,28 +228,48 @@ impl StreamParser {
                         let visible = self.phase == Phase::Content;
                         if rest.starts_with("<think>") {
                             self.think_depth += 1;
-                            if visible { content_event(events, "<think>"); }
+                            if visible {
+                                content_event(events, "<think>");
+                            }
                             pos += 7;
                         } else if rest.starts_with("</think>") {
                             self.think_depth = self.think_depth.saturating_sub(1);
-                            if visible { content_event(events, "</think>"); }
+                            if visible {
+                                content_event(events, "</think>");
+                            }
                             pos += 8;
-                        } else if visible && self.think_depth == 0 && !self.trigger.is_empty()
-                            && rest.starts_with(&self.trigger) {
+                        } else if visible
+                            && self.think_depth == 0
+                            && !self.trigger.is_empty()
+                            && rest.starts_with(&self.trigger)
+                        {
                             pos += self.trigger.len();
                             self.phase = Phase::AwaitRoot;
-                        } else if !visible && self.think_depth == 0
-                            && (rest.starts_with("<function_calls>") || rest.starts_with("<function_calls/")
-                                || rest.starts_with("<function_calls ") || rest.starts_with("<function_calls\n")
-                                || rest.starts_with("<function_calls\t") || rest.starts_with("<function_calls\r")) {
+                        } else if !visible
+                            && self.think_depth == 0
+                            && (rest.starts_with("<function_calls>")
+                                || rest.starts_with("<function_calls/")
+                                || rest.starts_with("<function_calls ")
+                                || rest.starts_with("<function_calls\n")
+                                || rest.starts_with("<function_calls\t")
+                                || rest.starts_with("<function_calls\r"))
+                        {
                             self.phase = Phase::Xml;
-                        } else if strict_prefix(rest, "<think>") || strict_prefix(rest, "</think>")
-                            || (visible && self.think_depth == 0 && strict_prefix(rest, &self.trigger))
-                            || (!visible && self.think_depth == 0 && strict_prefix(rest, "<function_calls>")) {
+                        } else if strict_prefix(rest, "<think>")
+                            || strict_prefix(rest, "</think>")
+                            || (visible
+                                && self.think_depth == 0
+                                && strict_prefix(rest, &self.trigger))
+                            || (!visible
+                                && self.think_depth == 0
+                                && strict_prefix(rest, "<function_calls>"))
+                        {
                             break;
                         } else {
                             let ch = rest.chars().next().unwrap();
-                            if visible { content_event(events, &rest[..ch.len_utf8()]); }
+                            if visible {
+                                content_event(events, &rest[..ch.len_utf8()]);
+                            }
                             pos += ch.len_utf8();
                         }
                     }
@@ -251,7 +288,9 @@ impl StreamParser {
                             if ended {
                                 pos += 3;
                                 self.cdata = false;
-                            } else { break; }
+                            } else {
+                                break;
+                            }
                         } else if rest.starts_with("<![CDATA[") {
                             if !self.scalar_context() && self.xml_think_depth == 0 {
                                 return Err("CDATA outside a scalar element".into());
@@ -260,18 +299,27 @@ impl StreamParser {
                             pos += 9;
                         } else if rest.starts_with("<!--") {
                             if let Some(n) = rest.find("-->") {
-                                if rest[4..n].contains("--") { return Err("invalid XML comment".into()); }
+                                if rest[4..n].contains("--") {
+                                    return Err("invalid XML comment".into());
+                                }
                                 pos += n + 3;
-                            } else { break; }
+                            } else {
+                                break;
+                            }
                         } else if strict_prefix(rest, "<![CDATA[") || strict_prefix(rest, "<!--") {
                             break;
                         } else if rest.starts_with('<') {
-                            let Some(end) = tag_end(rest) else { break; };
+                            let Some(end) = tag_end(rest) else {
+                                break;
+                            };
                             let (name, closing, empty) = parse_tag(&rest[1..end])?;
-                            if closing { self.close(&name, events)?; }
-                            else {
+                            if closing {
+                                self.close(&name, events)?;
+                            } else {
                                 self.open(&name, events)?;
-                                if empty { self.close(&name, events)?; }
+                                if empty {
+                                    self.close(&name, events)?;
+                                }
                             }
                             pos += end + 1;
                         } else if rest.starts_with('&') {
@@ -299,8 +347,10 @@ impl StreamParser {
     }
 
     fn scalar_context(&self) -> bool {
-        matches!(self.stack.last().map(String::as_str), Some("tool" | "args_json"))
-            || self.stack.len() == 4
+        matches!(
+            self.stack.last().map(String::as_str),
+            Some("tool" | "args_json")
+        ) || self.stack.len() == 4
     }
 
     fn open(&mut self, name: &str, events: &mut Vec<StreamEvent>) -> Result<(), String> {
@@ -308,7 +358,9 @@ impl StreamParser {
         // legacy <args> 的直接子元素是参数, 包括名为 think 的参数.
         let legacy_arg = parent == Some("args") && self.stack.len() == 3;
         if self.xml_think_depth > 0 || name == "think" && !self.scalar_context() && !legacy_arg {
-            if name != "think" { return Err("unexpected element inside think block".into()); }
+            if name != "think" {
+                return Err("unexpected element inside think block".into());
+            }
             self.xml_think_depth += 1;
             return Ok(());
         }
@@ -317,16 +369,23 @@ impl StreamParser {
             (Some("function_calls"), "function_call") => self.call = Some(Call::default()),
             (Some("function_call"), "tool") => {
                 let call = self.call.as_mut().unwrap();
-                if call.tool_seen { return Err("duplicate tool element".into()); }
+                if call.tool_seen {
+                    return Err("duplicate tool element".into());
+                }
                 call.tool_seen = true;
                 self.scalar.clear();
             }
             (Some("function_call"), "args_json" | "args") => {
                 let call = self.call.as_mut().unwrap();
-                if call.args_seen { return Err("duplicate argument element".into()); }
+                if call.args_seen {
+                    return Err("duplicate argument element".into());
+                }
                 call.args_seen = true;
-                if name == "args_json" { call.json = Some(JsonObject::default()); }
-                else { self.arguments("{", events); }
+                if name == "args_json" {
+                    call.json = Some(JsonObject::default());
+                } else {
+                    self.arguments("{", events);
+                }
             }
             (Some("args"), _) if self.stack.len() == 3 => self.scalar.clear(),
             _ => return Err(format!("unexpected XML element <{name}>")),
@@ -337,7 +396,9 @@ impl StreamParser {
 
     fn close(&mut self, name: &str, events: &mut Vec<StreamEvent>) -> Result<(), String> {
         if self.xml_think_depth > 0 {
-            if name != "think" { return Err(format!("unexpected closing element </{name}>")); }
+            if name != "think" {
+                return Err(format!("unexpected closing element </{name}>"));
+            }
             self.xml_think_depth -= 1;
             return Ok(());
         }
@@ -358,14 +419,23 @@ impl StreamParser {
             match name {
                 "tool" => {
                     let name = self.scalar.trim().to_owned();
-                    if name.is_empty() { return Err("empty tool name".into()); }
+                    if name.is_empty() {
+                        return Err("empty tool name".into());
+                    }
                     self.call.as_mut().unwrap().name = Some(name);
                     self.scalar.clear();
                     let pending = std::mem::take(&mut self.call.as_mut().unwrap().pending);
                     self.arguments(&pending, events);
                 }
                 "args_json" => {
-                    let tail = self.call.as_mut().unwrap().json.as_mut().unwrap().finish()?;
+                    let tail = self
+                        .call
+                        .as_mut()
+                        .unwrap()
+                        .json
+                        .as_mut()
+                        .unwrap()
+                        .finish()?;
                     self.arguments(&tail, events);
                 }
                 "args" => self.arguments("}", events),
@@ -373,7 +443,9 @@ impl StreamParser {
                     if self.call.as_ref().unwrap().name.is_none() {
                         return Err("function_call is missing a tool name".into());
                     }
-                    if !self.call.as_ref().unwrap().args_seen { self.arguments("{}", events); }
+                    if !self.call.as_ref().unwrap().args_seen {
+                        self.arguments("{}", events);
+                    }
                     self.call = None;
                 }
                 "function_calls" => self.phase = Phase::Done,
@@ -385,12 +457,23 @@ impl StreamParser {
     }
 
     fn text(&mut self, text: &str, events: &mut Vec<StreamEvent>) -> Result<(), String> {
-        if !text.chars().all(xml_char) { return Err("invalid XML character".into()); }
-        if self.xml_think_depth > 0 { return Ok(()); }
+        if !text.chars().all(xml_char) {
+            return Err("invalid XML character".into());
+        }
+        if self.xml_think_depth > 0 {
+            return Ok(());
+        }
         if self.stack.len() == 4 || self.stack.last().map(String::as_str) == Some("tool") {
             self.scalar.push_str(text);
         } else if self.stack.last().map(String::as_str) == Some("args_json") {
-            let chunk = self.call.as_mut().unwrap().json.as_mut().unwrap().feed(text)?;
+            let chunk = self
+                .call
+                .as_mut()
+                .unwrap()
+                .json
+                .as_mut()
+                .unwrap()
+                .feed(text)?;
             self.arguments(&chunk, events);
         } else if !text.trim().is_empty() {
             return Err("unexpected text between XML elements".into());
@@ -399,7 +482,9 @@ impl StreamParser {
     }
 
     fn arguments(&mut self, chunk: &str, events: &mut Vec<StreamEvent>) {
-        if chunk.is_empty() { return; }
+        if chunk.is_empty() {
+            return;
+        }
         let call = self.call.as_mut().unwrap();
         let Some(name) = call.name.as_ref() else {
             call.pending.push_str(chunk);
@@ -427,14 +512,21 @@ impl StreamParser {
                 }
             }
         }
-        events.push(StreamEvent::ToolDelta(json!({"index": index, "function": {"arguments": chunk}})));
+        events.push(StreamEvent::ToolDelta(
+            json!({"index": index, "function": {"arguments": chunk}}),
+        ));
     }
 }
 
 fn content_event(events: &mut Vec<StreamEvent>, text: &str) {
-    if text.is_empty() { return; }
-    if let Some(StreamEvent::Content(last)) = events.last_mut() { last.push_str(text); }
-    else { events.push(StreamEvent::Content(text.into())); }
+    if text.is_empty() {
+        return;
+    }
+    if let Some(StreamEvent::Content(last)) = events.last_mut() {
+        last.push_str(text);
+    } else {
+        events.push(StreamEvent::Content(text.into()));
+    }
 }
 
 fn strict_prefix(text: &str, marker: &str) -> bool {
@@ -442,7 +534,8 @@ fn strict_prefix(text: &str, marker: &str) -> bool {
 }
 
 fn suffix_prefix_len(text: &str, marker: &str) -> usize {
-    (1..marker.len().min(text.len() + 1)).rev()
+    (1..marker.len().min(text.len() + 1))
+        .rev()
         .find(|&n| text.is_char_boundary(text.len() - n) && text.ends_with(&marker[..n]))
         .unwrap_or(0)
 }
@@ -453,27 +546,47 @@ fn xml_char(ch: char) -> bool {
 
 /// URL 中没有分号的 &copy=1 等片段按上游行为保留.
 fn entity(text: &str) -> Result<Option<(usize, String)>, String> {
-    const NAMED: [(&str, &str); 5] = [("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&"), ("&quot;", "\""), ("&apos;", "'")];
+    const NAMED: [(&str, &str); 5] = [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&amp;", "&"),
+        ("&quot;", "\""),
+        ("&apos;", "'"),
+    ];
     for (encoded, decoded) in NAMED {
-        if text.starts_with(encoded) { return Ok(Some((encoded.len(), decoded.into()))); }
+        if text.starts_with(encoded) {
+            return Ok(Some((encoded.len(), decoded.into())));
+        }
     }
     if let Some(tail) = text.strip_prefix("&#") {
         if let Some(end) = text.find(';') {
             let token = &text[2..end];
-            let value = if let Some(hex) = token.strip_prefix('x').or_else(|| token.strip_prefix('X')) {
-                u32::from_str_radix(hex, 16)
-            } else { token.parse::<u32>() };
-            let ch = value.ok().and_then(char::from_u32).filter(|c| xml_char(*c))
+            let value =
+                if let Some(hex) = token.strip_prefix('x').or_else(|| token.strip_prefix('X')) {
+                    u32::from_str_radix(hex, 16)
+                } else {
+                    token.parse::<u32>()
+                };
+            let ch = value
+                .ok()
+                .and_then(char::from_u32)
+                .filter(|c| xml_char(*c))
                 .ok_or("invalid XML numeric entity")?;
             return Ok(Some((end + 1, ch.to_string())));
         }
         let numeric = if let Some(hex) = tail.strip_prefix('x').or_else(|| tail.strip_prefix('X')) {
             hex.chars().all(|c| c.is_ascii_hexdigit())
-        } else { tail.chars().all(|c| c.is_ascii_digit()) };
-        if numeric && tail.len() <= 10 { return Ok(None); }
+        } else {
+            tail.chars().all(|c| c.is_ascii_digit())
+        };
+        if numeric && tail.len() <= 10 {
+            return Ok(None);
+        }
         return Err("invalid XML numeric entity".into());
     }
-    if NAMED.iter().any(|(marker, _)| strict_prefix(text, marker)) { return Ok(None); }
+    if NAMED.iter().any(|(marker, _)| strict_prefix(text, marker)) {
+        return Ok(None);
+    }
     Ok(Some((1, "&".into())))
 }
 
@@ -481,15 +594,24 @@ fn tag_end(text: &str) -> Option<usize> {
     let mut quote = None;
     for (i, ch) in text.char_indices().skip(1) {
         if let Some(q) = quote {
-            if ch == q { quote = None; }
-        } else if ch == '\'' || ch == '"' { quote = Some(ch); }
-        else if ch == '>' { return Some(i); }
+            if ch == q {
+                quote = None;
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch == '>' {
+            return Some(i);
+        }
     }
     None
 }
 
-fn name_start(ch: char) -> bool { ch == '_' || ch == ':' || ch.is_alphabetic() }
-fn name_char(ch: char) -> bool { name_start(ch) || ch.is_ascii_digit() || ch == '-' || ch == '.' }
+fn name_start(ch: char) -> bool {
+    ch == '_' || ch == ':' || ch.is_alphabetic()
+}
+fn name_char(ch: char) -> bool {
+    name_start(ch) || ch.is_ascii_digit() || ch == '-' || ch == '.'
+}
 
 /// 仅处理工具协议所需的元素, 但接受合法的引号属性和空元素.
 fn parse_tag(raw: &str) -> Result<(String, bool, bool), String> {
@@ -499,14 +621,22 @@ fn parse_tag(raw: &str) -> Result<(String, bool, bool), String> {
     let raw = if empty { &raw[..raw.len() - 1] } else { raw };
     let end = raw.find(|c: char| !name_char(c)).unwrap_or(raw.len());
     let name = &raw[..end];
-    if !name.chars().next().is_some_and(name_start) { return Err("invalid XML tag name".into()); }
+    if !name.chars().next().is_some_and(name_start) {
+        return Err("invalid XML tag name".into());
+    }
     let mut tail = &raw[end..];
     let mut attributes = Vec::new();
     while !tail.is_empty() {
-        if !tail.starts_with(char::is_whitespace) { return Err("invalid XML tag syntax".into()); }
+        if !tail.starts_with(char::is_whitespace) {
+            return Err("invalid XML tag syntax".into());
+        }
         tail = tail.trim_start();
-        if tail.is_empty() { break; }
-        if closing { return Err("attributes on XML closing tag".into()); }
+        if tail.is_empty() {
+            break;
+        }
+        if closing {
+            return Err("attributes on XML closing tag".into());
+        }
         let n = tail.find(|c: char| !name_char(c)).unwrap_or(tail.len());
         let attr = &tail[..n];
         if !attr.chars().next().is_some_and(name_start) || attributes.contains(&attr) {
@@ -514,9 +644,14 @@ fn parse_tag(raw: &str) -> Result<(String, bool, bool), String> {
         }
         attributes.push(attr);
         tail = tail[n..].trim_start();
-        tail = tail.strip_prefix('=').ok_or("missing XML attribute equals sign")?.trim_start();
+        tail = tail
+            .strip_prefix('=')
+            .ok_or("missing XML attribute equals sign")?
+            .trim_start();
         let quote = tail.chars().next().ok_or("missing XML attribute value")?;
-        if quote != '\'' && quote != '"' { return Err("unquoted XML attribute".into()); }
+        if quote != '\'' && quote != '"' {
+            return Err("unquoted XML attribute".into());
+        }
         tail = &tail[1..];
         let end = tail.find(quote).ok_or("unclosed XML attribute")?;
         if tail[..end].contains('<') || !tail[..end].chars().all(xml_char) {
@@ -529,8 +664,14 @@ fn parse_tag(raw: &str) -> Result<(String, bool, bool), String> {
 
 fn call_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    format!("call_{time:032x}{:016x}", NEXT.fetch_add(1, Ordering::Relaxed))
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "call_{time:032x}{:016x}",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// 保留原始 think 内容, 仅在 think 外识别第一个工具触发标记.
@@ -539,9 +680,13 @@ pub fn visible_content(content: &str, trigger: &str) -> String {
     let events = parser.feed(content);
     let mut visible = String::new();
     for event in events {
-        if let StreamEvent::Content(text) = event { visible.push_str(&text); }
+        if let StreamEvent::Content(text) = event {
+            visible.push_str(&text);
+        }
     }
-    if parser.phase == Phase::Content { visible.push_str(&parser.buffer); }
+    if parser.phase == Phase::Content {
+        visible.push_str(&parser.buffer);
+    }
     visible
 }
 
@@ -552,7 +697,9 @@ pub fn parse_calls(content: &str, trigger: &str) -> Result<Vec<Value>, String> {
     events.extend(parser.finish()?);
     let mut calls: Vec<Value> = Vec::new();
     for event in events {
-        let StreamEvent::ToolDelta(delta) = event else { continue; };
+        let StreamEvent::ToolDelta(delta) = event else {
+            continue;
+        };
         let index = delta["index"].as_u64().ok_or("missing tool index")? as usize;
         if delta.get("id").is_some() {
             calls.push(json!({"id": delta["id"], "type": "function", "function": {
@@ -565,8 +712,9 @@ pub fn parse_calls(content: &str, trigger: &str) -> Result<Vec<Value>, String> {
         call["function"]["arguments"] = Value::String(format!("{previous}{chunk}"));
     }
     for call in &mut calls {
-        let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or(""))
-            .map_err(|e| format!("invalid tool arguments: {e}"))?;
+        let args: Value =
+            serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or(""))
+                .map_err(|e| format!("invalid tool arguments: {e}"))?;
         call["function"]["arguments"] = Value::String(args.to_string());
     }
     Ok(calls)
@@ -638,15 +786,20 @@ mod tests {
 
     #[test]
     fn cdata_delimiters_and_fenced_json_survive_character_splits() {
-        let args = json!({"text": "中<&]]x", "nested": {"brace": "}", "quote": "\"", "slash": "\\"}});
+        let args =
+            json!({"text": "中<&]]x", "nested": {"brace": "}", "quote": "\"", "slash": "\\"}});
         let input = format!("{TRIGGER}<function_calls><function_call><tool>echo</tool>\
             <args_json><![CDATA[```json\n{args}\n```]]></args_json></function_call></function_calls>");
         assert_stream(&input, "", json!([{"name": "echo", "arguments": args}]));
 
         let mut parser = StreamParser::new(TRIGGER);
-        let events = parser.feed(&format!("{TRIGGER}<function_calls><function_call><tool>echo</tool>\
-            <args_json><![CDATA[{{\"x\":"));
-        assert!(events.iter().any(|event| matches!(event, StreamEvent::ToolDelta(delta)
+        let events = parser.feed(&format!(
+            "{TRIGGER}<function_calls><function_call><tool>echo</tool>\
+            <args_json><![CDATA[{{\"x\":"
+        ));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::ToolDelta(delta)
             if delta["function"]["arguments"] == "{\"x\":")));
         parser.feed("1}]]></args_json></function_call></function_calls>");
         assert!(parser.finish().is_ok());
@@ -657,9 +810,13 @@ mod tests {
         let input = format!("{TRIGGER}<function_calls><function_call><tool>look&amp;up</tool>\
             <args_json>{{&quot;text&quot;:&quot;&lt;&gt;&amp;&apos;&#65;&#x1F642;&#X42;&quot;,\
             &quot;url&quot;:&quot;https://e/?a=1&copy=2&quot;}}</args_json></function_call></function_calls>");
-        assert_stream(&input, "", json!([{"name": "look&up", "arguments": {
-            "text": "<>&'A🙂B", "url": "https://e/?a=1&copy=2"
-        }}]));
+        assert_stream(
+            &input,
+            "",
+            json!([{"name": "look&up", "arguments": {
+                "text": "<>&'A🙂B", "url": "https://e/?a=1&copy=2"
+            }}]),
+        );
     }
 
     #[test]
@@ -668,24 +825,34 @@ mod tests {
             <tool>42</tool><args_json>true</args_json><args>null</args>\
             <function_call>[1,2]</function_call><function_calls>{{&quot;x&quot;:1}}</function_calls>\
             <think>hello &amp; world</think><empty/></args></function_call></function_calls>");
-        assert_stream(&input, "", json!([{"name": "legacy", "arguments": {
-            "tool": 42, "args_json": true, "args": null, "function_call": [1, 2],
-            "function_calls": {"x": 1}, "think": "hello & world", "empty": ""
-        }}]));
+        assert_stream(
+            &input,
+            "",
+            json!([{"name": "legacy", "arguments": {
+                "tool": 42, "args_json": true, "args": null, "function_call": [1, 2],
+                "function_calls": {"x": 1}, "think": "hello & world", "empty": ""
+            }}]),
+        );
     }
 
     #[test]
     fn multiple_tools_keep_distinct_ids_indices_and_argument_streams() {
-        let input = format!("{TRIGGER}<function_calls source='a>b'><!-- split comment -->\
+        let input = format!(
+            "{TRIGGER}<function_calls source='a>b'><!-- split comment -->\
             <function_call><tool>repeat</tool><args_json/></function_call>\
             <function_call><tool>repeat</tool><args><n>2</n></args></function_call>\
             <function_call><tool>搜索</tool><args_json>{{\"q\":\"三\"}}</args_json></function_call>\
-            </function_calls>");
-        assert_stream(&input, "", json!([
-            {"name": "repeat", "arguments": {}},
-            {"name": "repeat", "arguments": {"n": 2}},
-            {"name": "搜索", "arguments": {"q": "三"}}
-        ]));
+            </function_calls>"
+        );
+        assert_stream(
+            &input,
+            "",
+            json!([
+                {"name": "repeat", "arguments": {}},
+                {"name": "repeat", "arguments": {"n": 2}},
+                {"name": "搜索", "arguments": {"q": "三"}}
+            ]),
+        );
     }
 
     #[test]
@@ -693,8 +860,11 @@ mod tests {
         for args in ["<args_json>{\"n\":7}</args_json>", "<args><n>7</n></args>"] {
             let prefix = format!("{TRIGGER}<function_calls><function_call>{args}");
             let suffix = "<tool>later</tool></function_call></function_calls>";
-            assert_stream(&format!("{prefix}{suffix}"), "",
-                json!([{"name": "later", "arguments": {"n": 7}}]));
+            assert_stream(
+                &format!("{prefix}{suffix}"),
+                "",
+                json!([{"name": "later", "arguments": {"n": 7}}]),
+            );
             let mut parser = StreamParser::new(TRIGGER);
             for ch in prefix.chars() {
                 assert!(parser.feed(&ch.to_string()).is_empty());
@@ -713,13 +883,34 @@ mod tests {
         let cases = [
             ("", "trigger found without a function_calls element"),
             ("<function_calls><function_call/>", "missing a tool name"),
-            ("<function_calls><function_call><tool>x</tool><tool>y</tool>", "duplicate tool element"),
-            ("<function_calls><function_call><tool>x</args>", "mismatched closing element"),
-            ("<function_calls><function_call><tool>&#0;</tool>", "invalid XML numeric entity"),
-            ("<function_calls><function_call><tool>&#xZZ;</tool>", "invalid XML numeric entity"),
-            ("<function_calls><function_call><tool>x</tool><args_json>{\"n\":}</args_json>", "invalid args_json"),
-            ("<function_calls><function_call><tool>x</tool><args_json>{</args_json>", "truncated JSON object"),
-            ("<function_calls><function_call><tool>x</tool><args_json><![CDATA[{\"x\":1}", "truncated XML"),
+            (
+                "<function_calls><function_call><tool>x</tool><tool>y</tool>",
+                "duplicate tool element",
+            ),
+            (
+                "<function_calls><function_call><tool>x</args>",
+                "mismatched closing element",
+            ),
+            (
+                "<function_calls><function_call><tool>&#0;</tool>",
+                "invalid XML numeric entity",
+            ),
+            (
+                "<function_calls><function_call><tool>&#xZZ;</tool>",
+                "invalid XML numeric entity",
+            ),
+            (
+                "<function_calls><function_call><tool>x</tool><args_json>{\"n\":}</args_json>",
+                "invalid args_json",
+            ),
+            (
+                "<function_calls><function_call><tool>x</tool><args_json>{</args_json>",
+                "truncated JSON object",
+            ),
+            (
+                "<function_calls><function_call><tool>x</tool><args_json><![CDATA[{\"x\":1}",
+                "truncated XML",
+            ),
             ("<function_calls><function_call><tool>&#12", "truncated XML"),
         ];
         for (body, expected) in cases {
