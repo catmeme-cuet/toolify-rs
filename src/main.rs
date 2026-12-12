@@ -121,6 +121,9 @@ async fn chat(
     }
     let streaming = original["stream"].as_bool().unwrap_or(false);
     let transform_enabled = transform::should_transform(&original, &state.config);
+    if transform_enabled && state.config.features.enable_fc_error_retry && original["n"].as_u64().unwrap_or(1) != 1 {
+        return Err(bad_request("Function call error retry requires n=1"));
+    }
     let (service, actual_model) = state.config.route(&model).map_err(bad_request)?;
     let url = format!("{}/chat/completions", service.base_url.trim_end_matches('/'));
     let key = if state.config.features.key_passthrough { client_key } else { service.api_key.clone() };
@@ -227,16 +230,32 @@ fn buffered_events(result: &Value, include_usage: bool) -> Vec<Event> {
     events
 }
 
+// 在 SSE 解码前限制原始字节, 防止没有事件结束符的响应无限占用缓冲区.
+fn bounded_bytes(response: reqwest::Response) -> impl Stream<Item = Result<Vec<u8>, std::io::Error>> + Send {
+    async_stream::try_stream! {
+        let mut source = response.bytes_stream();
+        let mut size = 0usize;
+        while let Some(bytes) = source.next().await {
+            let bytes = bytes.map_err(std::io::Error::other)?;
+            size = size.saturating_add(bytes.len());
+            if size > RESPONSE_LIMIT {
+                Err(std::io::Error::other("Upstream stream exceeds 16 MiB"))?;
+            }
+            yield bytes.to_vec();
+        }
+    }
+}
+
 // 使用 SSE 解码库处理 UTF-8 和事件边界, 网络分块不直接等同于 JSON 分块.
 async fn collect_stream(response: reqwest::Response, model: &str) -> Result<Value, ApiError> {
-    let mut events = response.bytes_stream().eventsource();
+    let events = bounded_bytes(response).eventsource();
+    futures_util::pin_mut!(events);
     let mut result = json!({"id":format!("chatcmpl-{}",Uuid::new_v4().simple()),"object":"chat.completion","created":now(),"model":model,"choices":[]});
     let mut choices: BTreeMap<u64, Value> = BTreeMap::new();
     let mut size = 0;
-    let mut done = false;
     while let Some(event) = events.next().await {
         let event = event.map_err(|_| upstream_error("Invalid or interrupted upstream SSE stream"))?;
-        if event.data.trim() == "[DONE]" { done = true; break; }
+        if event.data.trim() == "[DONE]" { break; }
         size += event.data.len();
         if size > RESPONSE_LIMIT { return Err(upstream_error("Upstream stream exceeds 16 MiB")); }
         let value: Value = serde_json::from_str(&event.data).map_err(|_| upstream_error("Invalid JSON in upstream SSE event"))?;
@@ -263,7 +282,7 @@ async fn collect_stream(response: reqwest::Response, model: &str) -> Result<Valu
             }
         }
     }
-    if !done && (choices.is_empty() || choices.values().any(|v| v["finish_reason"].is_null())) {
+    if choices.is_empty() || choices.values().any(|v| v["finish_reason"].is_null()) {
         return Err(upstream_error("Upstream stream ended before completion"));
     }
     result["choices"] = json!(choices.into_values().collect::<Vec<_>>());
@@ -286,7 +305,8 @@ fn live_events(
     tools: Vec<Value>, transformed: bool, include_usage: bool,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send {
     async_stream::stream! {
-        let mut source = response.bytes_stream().eventsource();
+        let source = bounded_bytes(response).eventsource();
+        futures_util::pin_mut!(source);
         let mut id = format!("chatcmpl-{}", Uuid::new_v4().simple());
         let mut created = now();
         let mut choices: BTreeMap<u64, LiveChoice> = BTreeMap::new();
@@ -294,10 +314,9 @@ fn live_events(
         let mut reasoning = String::new();
         let mut received_bytes = 0usize;
         let mut failure: Option<String> = None;
-        let mut done = false;
         while let Some(event) = source.next().await {
-            let event = match event { Ok(event) => event, Err(_) => { failure = Some("Upstream SSE connection interrupted".into()); break; } };
-            if event.data.trim() == "[DONE]" { done = true; break; }
+            let event = match event { Ok(event) => event, Err(_) => { failure = Some("Upstream SSE connection interrupted or exceeded size limit".into()); break; } };
+            if event.data.trim() == "[DONE]" { break; }
             received_bytes += event.data.len();
             if received_bytes > RESPONSE_LIMIT { failure = Some("Upstream stream exceeds 16 MiB".into()); break; }
             let value: Value = match serde_json::from_str(&event.data) {
@@ -334,7 +353,7 @@ fn live_events(
                 }
             }
         }
-        if failure.is_none() && !done && (choices.is_empty() || choices.values().any(|v| v.finish.is_none())) {
+        if failure.is_none() && (choices.is_empty() || choices.values().any(|v| v.finish.is_none())) {
             failure = Some("Upstream stream ended before completion".into());
         }
         if failure.is_none() {

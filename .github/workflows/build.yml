@@ -76,7 +76,7 @@ jobs:
           cp target/release/toolify-rs dist/linux-${{ matrix.arch }}/toolify-rs
           cp LICENSE NOTICE config.example.yaml dist/linux-${{ matrix.arch }}/
           tar -C dist/linux-${{ matrix.arch }} -czf dist/toolify-rs-linux-${{ matrix.arch }}.tar.gz .
-          sha256sum dist/toolify-rs-linux-${{ matrix.arch }}.tar.gz > dist/SHA256SUMS-${{ matrix.arch }}
+          (cd dist && sha256sum toolify-rs-linux-${{ matrix.arch }}.tar.gz > SHA256SUMS-${{ matrix.arch }})
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: linux-${{ matrix.arch }}
@@ -151,7 +151,10 @@ jobs:
           docker run --rm "$IMAGE@$DIGEST" --version
           printf 'Image: `%s@%s`\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
   docker-archive:
-    needs: verify
+    needs: [verify, image]
+    permissions:
+      contents: read
+      packages: read
     if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       matrix:
@@ -172,9 +175,15 @@ jobs:
         env:
           RELEASE_VERSION: ${{ github.ref_name }}
           ARCH: ${{ matrix.arch }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
-          chmod 755 "dist/linux-$ARCH/toolify-rs"
-          docker build -f Dockerfile.release --build-arg TARGETARCH="$ARCH" -t "toolify-rs:$RELEASE_VERSION-$ARCH" .
+          image="ghcr.io/${REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+          docker pull "$image:$RELEASE_VERSION"
+          docker tag "$image:$RELEASE_VERSION" "toolify-rs:$RELEASE_VERSION-$ARCH"
+          docker image inspect "$image:$RELEASE_VERSION" --format '{{json .RepoDigests}}' > "DIGEST-docker-$ARCH.json"
           docker run --rm "toolify-rs:$RELEASE_VERSION-$ARCH" --version
           docker run --rm -v "$PWD/config.example.yaml:/app/config.yaml:ro" "toolify-rs:$RELEASE_VERSION-$ARCH" --config /app/config.yaml --check-config
           docker save "toolify-rs:$RELEASE_VERSION-$ARCH" | gzip > "toolify-rs-docker-linux-$ARCH.tar.gz"
@@ -185,9 +194,10 @@ jobs:
           path: |
             toolify-rs-docker-*.tar.gz
             SHA256SUMS-docker-*
+            DIGEST-docker-*.json
           if-no-files-found: error
   release:
-    needs: [verify, docker-archive]
+    needs: [verify, docker-archive, image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:

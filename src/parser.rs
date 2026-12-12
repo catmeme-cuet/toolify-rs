@@ -304,12 +304,14 @@ impl StreamParser {
     }
 
     fn open(&mut self, name: &str, events: &mut Vec<StreamEvent>) -> Result<(), String> {
-        if self.xml_think_depth > 0 || name == "think" && !self.scalar_context() {
+        let parent = self.stack.last().map(String::as_str);
+        // legacy <args> 的直接子元素是参数, 包括名为 think 的参数.
+        let legacy_arg = parent == Some("args") && self.stack.len() == 3;
+        if self.xml_think_depth > 0 || name == "think" && !self.scalar_context() && !legacy_arg {
             if name != "think" { return Err("unexpected element inside think block".into()); }
             self.xml_think_depth += 1;
             return Ok(());
         }
-        let parent = self.stack.last().map(String::as_str);
         match (parent, name) {
             (None, "function_calls") => {}
             (Some("function_calls"), "function_call") => self.call = Some(Call::default()),

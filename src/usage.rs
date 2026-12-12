@@ -52,9 +52,9 @@ impl TokenCounter {
         }
         if !response["usage"].is_object() { response["usage"] = json!({}); }
         let usage = &mut response["usage"];
-        if usage["prompt_tokens"].as_u64().unwrap_or(0) == 0 { usage["prompt_tokens"] = json!(prompt); }
-        if usage["completion_tokens"].as_u64().unwrap_or(0) == 0 { usage["completion_tokens"] = json!(completion); }
-        if usage["total_tokens"].as_u64().unwrap_or(0) == 0 {
+        if usage["prompt_tokens"].as_u64().is_none() { usage["prompt_tokens"] = json!(prompt); }
+        if usage["completion_tokens"].as_u64().is_none() { usage["completion_tokens"] = json!(completion); }
+        if usage["total_tokens"].as_u64().is_none() {
             usage["total_tokens"] = json!(usage["prompt_tokens"].as_u64().unwrap_or(0) + usage["completion_tokens"].as_u64().unwrap_or(0));
         }
     }
