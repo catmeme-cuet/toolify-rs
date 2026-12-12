@@ -6,19 +6,20 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 /// 是否需要解析本轮返回的工具调用. 历史消息预处理始终由 prepare 执行.
-/// none 仍注入禁止工具的指令, 但本轮不解析工具输出.
+/// 与上游一致, none 仍注入禁止工具的指令并解析可能违规的模型输出.
 pub fn should_transform(body: &Value, config: &Config) -> bool {
     config.features.enable_function_calling
-        && body.get("tools").or_else(|| body.get("functions"))
+        && body.get("tools").filter(|v| !v.is_null()).or_else(|| body.get("functions"))
             .and_then(Value::as_array).is_some_and(|tools| !tools.is_empty())
-        && body.get("tool_choice").or_else(|| body.get("function_call"))
-            .and_then(Value::as_str) != Some("none")
 }
 
 pub fn prepare(body: &Value, config: &Config, trigger: &str) -> Result<Value, String> {
     let mut output = body.as_object().cloned().ok_or("Request body must be an object")?;
     let messages = body.get("messages").and_then(Value::as_array)
-        .ok_or("messages must be an array")?;
+        .ok_or("messages must be a non-empty array")?;
+    if messages.is_empty() {
+        return Err("messages must be a non-empty array".into());
+    }
     let mut processed = preprocess_messages(messages, config, trigger)?;
     let tools = request_tools(body)?;
     if config.features.enable_function_calling && !tools.is_empty() {
@@ -381,4 +382,281 @@ fn substitute(template: &str, replacements: &[(&str, &str)]) -> String {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ClientAuthentication, Features, Server};
+
+    const TRIGGER: &str = "<Function_Test_Start/>";
+
+    fn config() -> Config {
+        Config {
+            server: Server::default(),
+            upstream_services: Vec::new(),
+            client_authentication: ClientAuthentication { allowed_keys: vec!["client".into()] },
+            features: Features::default(),
+        }
+    }
+
+    fn tool() -> Value {
+        json!({"type": "function", "function": {
+            "name": "Grep", "description": "Search files",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "-i": {"type": "boolean"},
+                    "path": {"type": "string", "minLength": 1},
+                    "options": {"type": "object", "properties": {
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 10}
+                    }, "required": ["limit"], "additionalProperties": false}
+                }, "required": ["path"], "additionalProperties": false
+            }
+        }})
+    }
+
+    fn request() -> Value {
+        json!({"model": "unchanged", "stream": true, "temperature": 0.2,
+            "metadata": {"tag": "keep"}, "tools": [tool()],
+            "messages": [{"role": "user", "content": "Search"}]})
+    }
+
+    #[test]
+    fn prompt_contains_protocol_and_full_schema_and_preserves_request_fields() {
+        let body = request();
+        let prepared = prepare(&body, &config(), TRIGGER).unwrap();
+        let prompt = prepared["messages"][0]["content"].as_str().unwrap();
+        for part in [TRIGGER, "<function_calls>", "<function_call>", "<tool>",
+            "<args_json><![CDATA[", "</args_json>", "</function_call>", "</function_calls>",
+            "\"-i\"", "\"limit\"", "\"maximum\"", "\"additionalProperties\""] {
+            assert!(prompt.contains(part), "missing {part}");
+        }
+        for key in ["model", "stream", "temperature", "metadata"] {
+            assert_eq!(prepared[key], body[key]);
+        }
+        assert!(prepared.get("tools").is_none());
+        assert_eq!(body["tools"][0], tool());
+    }
+
+    #[test]
+    fn tool_choices_none_required_named_and_parallel_limit() {
+        for (choice, expected) in [
+            (json!("none"), "prohibited from using any tools"),
+            (json!("required"), "MUST call at least one tool"),
+            (json!({"type": "function", "function": {"name": "Grep"}}), "ONLY the tool named `Grep`"),
+        ] {
+            let mut body = request();
+            body["tool_choice"] = choice;
+            body["parallel_tool_calls"] = json!(false);
+            assert!(should_transform(&body, &config()));
+            let prepared = prepare(&body, &config(), TRIGGER).unwrap();
+            let prompt = prepared["messages"][0]["content"].as_str().unwrap();
+            assert!(prompt.contains(expected));
+            assert!(prompt.contains("at most one tool"));
+            assert!(prepared.get("tool_choice").is_none());
+            assert!(prepared.get("parallel_tool_calls").is_none());
+        }
+        let mut body = request();
+        body["tool_choice"] = json!({"type": "function", "function": {"name": "missing"}});
+        assert!(prepare(&body, &config(), TRIGGER).unwrap_err().contains("not in the tools list"));
+        body["tool_choice"] = json!({"type": "function", "function": {"name": ""}});
+        assert!(prepare(&body, &config(), TRIGGER).is_err());
+    }
+
+    #[test]
+    fn assistant_calls_use_one_wrapper_and_split_cdata_and_escape_names() {
+        let body = json!({"messages": [{"role": "assistant", "content": "Keep text",
+            "reasoning_content": "Keep reasoning", "tool_calls": [
+                {"id": "one", "function": {"name": "A&B", "arguments": {"value": "]]><tag>"}}},
+                {"id": "two", "function": {"name": "other", "arguments": "{}"}}
+            ]}]});
+        let prepared = prepare(&body, &config(), TRIGGER).unwrap();
+        let message = &prepared["messages"][0];
+        let text = message["content"].as_str().unwrap();
+        assert!(text.starts_with("Keep text\n"));
+        assert_eq!(text.matches(TRIGGER).count(), 1);
+        assert_eq!(text.matches("<function_calls>").count(), 1);
+        assert_eq!(text.matches("<function_call>").count(), 2);
+        assert!(text.contains("<tool>A&amp;B</tool>"));
+        assert!(text.contains("]]]]><![CDATA[>"));
+        assert_eq!(message["reasoning_content"], "Keep reasoning");
+        assert!(message.get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn tool_results_recover_name_and_arguments_by_id_and_accept_empty_content() {
+        let body = json!({"messages": [
+            {"role": "assistant", "tool_calls": [
+                {"id": "first", "function": {"name": "Grep", "arguments": "{\"path\":\".\"}"}},
+                {"id": "second", "function": {"name": "Read", "arguments": {"file": "x"}}}
+            ]},
+            {"role": "tool", "tool_call_id": "second", "content": "", "custom": 42},
+            {"role": "tool", "tool_call_id": "first", "content": "found"}
+        ]});
+        let prepared = prepare(&body, &config(), TRIGGER).unwrap();
+        let result = &prepared["messages"][1];
+        assert_eq!(result["role"], "user");
+        assert_eq!(result["custom"], 42);
+        assert!(result.get("tool_call_id").is_none());
+        let text = result["content"].as_str().unwrap();
+        assert!(text.contains("Tool name: Read"));
+        assert!(text.contains("\"file\":\"x\""));
+        assert!(text.contains("<tool_result>\n\n</tool_result>"));
+        assert!(prepared["messages"][2]["content"].as_str().unwrap().contains("Tool name: Grep"));
+    }
+
+    #[test]
+    fn rejects_orphan_results_missing_content_and_non_object_history_arguments() {
+        for message in [
+            json!({"role": "tool", "content": "x"}),
+            json!({"role": "tool", "tool_call_id": "missing", "content": "x"}),
+            json!({"role": "assistant", "tool_calls": [{"function": {"name": "Grep", "arguments": "[]"}}]}),
+            json!({"role": "assistant", "tool_calls": [{"function": {"name": "Grep", "arguments": "{"}}]}),
+        ] {
+            assert!(prepare(&json!({"messages": [message]}), &config(), TRIGGER).is_err());
+        }
+        let body = json!({"messages": [
+            {"role": "assistant", "tool_calls": [{"id": "one", "function": {"name": "Grep", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "one", "content": null}
+        ]});
+        assert!(prepare(&body, &config(), TRIGGER).unwrap_err().contains("missing content"));
+    }
+
+    #[test]
+    fn multimodal_parts_survive_all_message_conversions() {
+        let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}});
+        let body = json!({"messages": [
+            {"role": "developer", "content": [{"type": "text", "text": "Instructions"}, image.clone()], "custom": true},
+            {"role": "user", "content": [image.clone()]},
+            {"role": "assistant", "content": [image.clone()], "tool_calls": [
+                {"id": "one", "function": {"name": "Grep", "arguments": {}}}
+            ]},
+            {"role": "tool", "tool_call_id": "one", "content": [image.clone()]}
+        ]});
+        let prepared = prepare(&body, &config(), TRIGGER).unwrap();
+        assert_eq!(prepared["messages"][0]["role"], "system");
+        assert_eq!(prepared["messages"][0]["content"], body["messages"][0]["content"]);
+        assert_eq!(prepared["messages"][0]["custom"], true);
+        assert_eq!(prepared["messages"][1], body["messages"][1]);
+        assert_eq!(prepared["messages"][2]["content"][0], image);
+        assert!(prepared["messages"][2]["content"][1]["text"].as_str().unwrap().contains(TRIGGER));
+        assert_eq!(prepared["messages"][3]["content"][1], image);
+        let mut settings = config();
+        settings.features.convert_developer_to_system = false;
+        assert_eq!(prepare(&body, &settings, TRIGGER).unwrap()["messages"][0]["role"], "developer");
+    }
+
+    #[test]
+    fn legacy_functions_choice_and_history_are_normalized() {
+        let body = json!({"functions": [tool()["function"].clone()], "tools": null,
+            "function_call": {"name": "Grep"}, "messages": [
+                {"role": "assistant", "function_call": {"name": "Grep", "arguments": "{\"path\":\".\"}"}},
+                {"role": "function", "name": "Grep", "content": "done"}
+            ]});
+        assert!(should_transform(&body, &config()));
+        let prepared = prepare(&body, &config(), TRIGGER).unwrap();
+        assert!(prepared["messages"][0]["content"].as_str().unwrap().contains("ONLY the tool named `Grep`"));
+        assert!(prepared["messages"][1]["content"].as_str().unwrap().contains("<tool>Grep</tool>"));
+        assert_eq!(prepared["messages"][2]["role"], "user");
+        assert!(prepared.get("functions").is_none());
+        assert!(prepared.get("function_call").is_none());
+    }
+
+    #[test]
+    fn disabled_feature_strips_tool_fields_but_preprocesses_developer() {
+        let mut settings = config();
+        settings.features.enable_function_calling = false;
+        let mut body = request();
+        body["messages"][0]["role"] = json!("developer");
+        body["tool_choice"] = json!("required");
+        assert!(!should_transform(&body, &settings));
+        let prepared = prepare(&body, &settings, TRIGGER).unwrap();
+        assert_eq!(prepared["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(prepared["messages"][0]["role"], "system");
+        assert!(prepared.get("tools").is_none());
+        assert!(prepared.get("tool_choice").is_none());
+        assert!(!should_transform(&json!({"messages": [{}]}), &config()));
+    }
+
+    #[test]
+    fn invalid_messages_and_invalid_schema_fail_before_forwarding() {
+        for body in [json!(null), json!({}), json!({"messages": null}),
+            json!({"messages": []}), json!({"messages": "x"}),
+            json!({"messages": [null]}), json!({"messages": [{"content": "no role"}]})] {
+            assert!(prepare(&body, &config(), TRIGGER).is_err(), "{body}");
+        }
+        let mut body = request();
+        body["tools"][0]["function"]["parameters"]["required"] = json!(["missing"]);
+        assert!(prepare(&body, &config(), TRIGGER).unwrap_err().contains("not defined in properties"));
+        body["tools"][0]["function"]["parameters"]["required"] = json!([true]);
+        assert!(prepare(&body, &config(), TRIGGER).is_err());
+    }
+
+    #[test]
+    fn schema_validation_covers_nested_numeric_and_exact_parameter_names() {
+        let tools = vec![tool()];
+        let valid = json!({"name": "Grep", "args": {"path": ".", "-i": true, "options": {"limit": 2}}});
+        assert!(validate_calls(&[valid], &tools).is_ok());
+        assert!(validate_calls(&[json!({"function": {"name": "Grep", "arguments": "{\"path\":\".\"}"}})], &tools).is_ok());
+        for args in [json!({}), json!({"path": ""}), json!({"path": ".", "i": true}),
+            json!({"path": ".", "-i": "true"}), json!({"path": ".", "options": {"limit": 11}}),
+            json!({"path": ".", "options": {"limit": 1.5}}), json!([])] {
+            assert!(validate_calls(&[json!({"name": "Grep", "args": args})], &tools).is_err());
+        }
+        assert!(validate_calls(&[json!({"name": "missing", "args": {}})], &tools).unwrap_err().contains("unknown tool"));
+        assert!(validate_calls(&[json!({"name": "Grep"})], &tools).is_err());
+    }
+
+    #[test]
+    fn schema_local_refs_combinators_patterns_and_arrays_are_validated() {
+        let tools = vec![json!({"type": "function", "function": {"name": "test", "parameters": {
+            "$defs": {"word": {"type": "string", "pattern": "^[a-z]+$", "minLength": 2}},
+            "type": "object", "properties": {
+                "words": {"type": "array", "items": {"$ref": "#/$defs/word"}, "minItems": 1, "uniqueItems": true},
+                "mode": {"oneOf": [{"const": "fast"}, {"const": "slow"}]}
+            }, "required": ["words", "mode"], "additionalProperties": false
+        }}})];
+        let validate = |args| validate_calls(&[json!({"name": "test", "args": args})], &tools);
+        assert!(validate(json!({"words": ["abc"], "mode": "fast"})).is_ok());
+        for args in [json!({"words": [], "mode": "fast"}),
+            json!({"words": ["abc", "abc"], "mode": "fast"}),
+            json!({"words": ["ABC"], "mode": "fast"}),
+            json!({"words": ["abc"], "mode": "other"})] {
+            assert!(validate(args).is_err());
+        }
+    }
+
+    #[test]
+    fn external_schema_refs_are_rejected_but_ref_shaped_data_is_allowed() {
+        for reference in ["https://example.com/schema.json", "file:///tmp/schema.json", "other.json", "//example.com/schema"] {
+            let mut body = request();
+            body["tools"][0]["function"]["parameters"] = json!({"$ref": reference});
+            assert!(prepare(&body, &config(), TRIGGER).unwrap_err().contains("External JSON Schema references are disabled"));
+            assert!(validate_calls(&[json!({"name": "Grep", "args": {}})], body["tools"].as_array().unwrap()).is_err());
+        }
+        assert!(reject_external_references(&json!({"properties": {"x": {"anyOf": [{"$ref": "remote.json"}]}}})).is_err());
+        assert!(reject_external_references(&json!({"const": {"$ref": "ordinary-data"},
+            "examples": [{"$ref": "ordinary-data"}]})).is_ok());
+    }
+
+    #[test]
+    fn custom_templates_preserve_inserted_tokens_and_json_braces() {
+        let mut settings = config();
+        settings.features.prompt_template = Some("Tools: {tools_list}\nSignal: {trigger_signal}\nJSON: {\"key\": 1}".into());
+        let mut body = request();
+        body["tools"][0]["function"]["description"] = json!("Literal {trigger_signal}");
+        let prepared = prepare(&body, &settings, TRIGGER).unwrap();
+        let prompt = prepared["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("Literal {trigger_signal}"));
+        assert!(prompt.contains(&format!("Signal: {TRIGGER}")));
+        assert!(prompt.contains("JSON: {\"key\": 1}"));
+        settings.features.fc_error_retry_prompt_template = Some("{original_response}|{error_details}".into());
+        assert_eq!(retry_prompt("literal {error_details}", "invalid JSON", &settings), "literal {error_details}|invalid JSON");
+        let default = retry_prompt("original", "missing path", &config());
+        assert!(default.contains("original"));
+        assert!(default.contains("missing path"));
+        assert!(default.contains("<function_calls>"));
+        assert!(default.contains("CDATA"));
+    }
 }

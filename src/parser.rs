@@ -455,7 +455,7 @@ fn entity(text: &str) -> Result<Option<(usize, String)>, String> {
     for (encoded, decoded) in NAMED {
         if text.starts_with(encoded) { return Ok(Some((encoded.len(), decoded.into()))); }
     }
-    if text.starts_with("&#") {
+    if let Some(tail) = text.strip_prefix("&#") {
         if let Some(end) = text.find(';') {
             let token = &text[2..end];
             let value = if let Some(hex) = token.strip_prefix('x').or_else(|| token.strip_prefix('X')) {
@@ -465,7 +465,6 @@ fn entity(text: &str) -> Result<Option<(usize, String)>, String> {
                 .ok_or("invalid XML numeric entity")?;
             return Ok(Some((end + 1, ch.to_string())));
         }
-        let tail = &text[2..];
         let numeric = if let Some(hex) = tail.strip_prefix('x').or_else(|| tail.strip_prefix('X')) {
             hex.chars().all(|c| c.is_ascii_hexdigit())
         } else { tail.chars().all(|c| c.is_ascii_digit()) };
@@ -569,4 +568,169 @@ pub fn parse_calls(content: &str, trigger: &str) -> Result<Vec<Value>, String> {
         call["function"]["arguments"] = Value::String(args.to_string());
     }
     Ok(calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRIGGER: &str = "§TOOLS§";
+
+    fn assert_stream(input: &str, visible: &str, expected: Value) {
+        let mut parser = StreamParser::new(TRIGGER);
+        let mut events = Vec::new();
+        for ch in input.chars() {
+            events.extend(parser.feed(&ch.to_string()));
+        }
+        events.extend(parser.finish().expect("valid stream"));
+        assert!(parser.finish().unwrap().is_empty());
+        let mut content = String::new();
+        let mut calls: Vec<Value> = Vec::new();
+        let mut ids = Vec::new();
+        for event in events {
+            match event {
+                StreamEvent::Content(text) => content.push_str(&text),
+                StreamEvent::ToolDelta(delta) => {
+                    let index = delta["index"].as_u64().unwrap() as usize;
+                    if let Some(id) = delta.get("id") {
+                        assert_eq!(index, calls.len());
+                        assert_eq!(delta["type"], "function");
+                        assert!(id.as_str().unwrap().starts_with("call_"));
+                        assert!(!ids.contains(id));
+                        ids.push(id.clone());
+                        calls.push(json!({"name": delta["function"]["name"], "arguments": ""}));
+                    }
+                    let chunk = delta["function"]["arguments"].as_str().unwrap();
+                    let args = calls[index]["arguments"].as_str().unwrap();
+                    calls[index]["arguments"] = Value::String(format!("{args}{chunk}"));
+                }
+            }
+        }
+        assert_eq!(content, visible);
+        assert_eq!(visible_content(input, TRIGGER), visible);
+        assert_eq!(parser.has_calls(), !calls.is_empty());
+        for call in &mut calls {
+            call["arguments"] = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+        }
+        assert_eq!(Value::Array(calls), expected);
+        let complete: Vec<Value> = parse_calls(input, TRIGGER).unwrap().into_iter().map(|call| {
+            json!({"name": call["function"]["name"], "arguments":
+                serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap()})
+        }).collect();
+        assert_eq!(Value::Array(complete), expected);
+    }
+
+    #[test]
+    fn trigger_split_at_every_character_preserves_unicode_content() {
+        let input = format!("你好🙂{TRIGGER}<function_calls><function_call><tool>ping</tool></function_call></function_calls>ignored");
+        assert_stream(&input, "你好🙂", json!([{"name": "ping", "arguments": {}}]));
+        assert_stream("普通正文§TOOL", "普通正文§TOOL", json!([]));
+    }
+
+    #[test]
+    fn nested_think_blocks_hide_triggers_and_xml_think_is_ignored() {
+        let visible = format!("<think>外{TRIGGER}<think>内{TRIGGER}</think></think>正文");
+        let input = format!("{visible}{TRIGGER}<think>{TRIGGER}</think><function_calls><think>ignored<think>nested</think></think><function_call><tool>ping</tool><think>skip</think></function_call></function_calls>");
+        assert_stream(&input, &visible, json!([{"name": "ping", "arguments": {}}]));
+    }
+
+    #[test]
+    fn cdata_delimiters_and_fenced_json_survive_character_splits() {
+        let args = json!({"text": "中<&]]x", "nested": {"brace": "}", "quote": "\"", "slash": "\\"}});
+        let input = format!("{TRIGGER}<function_calls><function_call><tool>echo</tool>\
+            <args_json><![CDATA[```json\n{args}\n```]]></args_json></function_call></function_calls>");
+        assert_stream(&input, "", json!([{"name": "echo", "arguments": args}]));
+
+        let mut parser = StreamParser::new(TRIGGER);
+        let events = parser.feed(&format!("{TRIGGER}<function_calls><function_call><tool>echo</tool>\
+            <args_json><![CDATA[{{\"x\":"));
+        assert!(events.iter().any(|event| matches!(event, StreamEvent::ToolDelta(delta)
+            if delta["function"]["arguments"] == "{\"x\":")));
+        parser.feed("1}]]></args_json></function_call></function_calls>");
+        assert!(parser.finish().is_ok());
+    }
+
+    #[test]
+    fn xml_entities_decode_across_chunks_and_preserve_url_ampersands() {
+        let input = format!("{TRIGGER}<function_calls><function_call><tool>look&amp;up</tool>\
+            <args_json>{{&quot;text&quot;:&quot;&lt;&gt;&amp;&apos;&#65;&#x1F642;&#X42;&quot;,\
+            &quot;url&quot;:&quot;https://e/?a=1&copy=2&quot;}}</args_json></function_call></function_calls>");
+        assert_stream(&input, "", json!([{"name": "look&up", "arguments": {
+            "text": "<>&'A🙂B", "url": "https://e/?a=1&copy=2"
+        }}]));
+    }
+
+    #[test]
+    fn legacy_arguments_allow_protocol_tag_names_and_typed_values() {
+        let input = format!("{TRIGGER}<function_calls><function_call><tool>legacy</tool><args>\
+            <tool>42</tool><args_json>true</args_json><args>null</args>\
+            <function_call>[1,2]</function_call><function_calls>{{&quot;x&quot;:1}}</function_calls>\
+            <think>hello &amp; world</think><empty/></args></function_call></function_calls>");
+        assert_stream(&input, "", json!([{"name": "legacy", "arguments": {
+            "tool": 42, "args_json": true, "args": null, "function_call": [1, 2],
+            "function_calls": {"x": 1}, "think": "hello & world", "empty": ""
+        }}]));
+    }
+
+    #[test]
+    fn multiple_tools_keep_distinct_ids_indices_and_argument_streams() {
+        let input = format!("{TRIGGER}<function_calls source='a>b'><!-- split comment -->\
+            <function_call><tool>repeat</tool><args_json/></function_call>\
+            <function_call><tool>repeat</tool><args><n>2</n></args></function_call>\
+            <function_call><tool>搜索</tool><args_json>{{\"q\":\"三\"}}</args_json></function_call>\
+            </function_calls>");
+        assert_stream(&input, "", json!([
+            {"name": "repeat", "arguments": {}},
+            {"name": "repeat", "arguments": {"n": 2}},
+            {"name": "搜索", "arguments": {"q": "三"}}
+        ]));
+    }
+
+    #[test]
+    fn arguments_before_tool_are_buffered_until_the_name_is_complete() {
+        for args in ["<args_json>{\"n\":7}</args_json>", "<args><n>7</n></args>"] {
+            let prefix = format!("{TRIGGER}<function_calls><function_call>{args}");
+            let suffix = "<tool>later</tool></function_call></function_calls>";
+            assert_stream(&format!("{prefix}{suffix}"), "",
+                json!([{"name": "later", "arguments": {"n": 7}}]));
+            let mut parser = StreamParser::new(TRIGGER);
+            for ch in prefix.chars() {
+                assert!(parser.feed(&ch.to_string()).is_empty());
+            }
+            assert!(!parser.has_calls());
+            let events = parser.feed(suffix);
+            assert!(matches!(&events[0], StreamEvent::ToolDelta(delta)
+                if delta.get("id").is_some() && delta["function"]["name"] == "later"));
+            assert!(parser.has_calls());
+            assert!(parser.finish().is_ok());
+        }
+    }
+
+    #[test]
+    fn invalid_and_truncated_inputs_keep_the_first_error_until_finish() {
+        let cases = [
+            ("", "trigger found without a function_calls element"),
+            ("<function_calls><function_call/>", "missing a tool name"),
+            ("<function_calls><function_call><tool>x</tool><tool>y</tool>", "duplicate tool element"),
+            ("<function_calls><function_call><tool>x</args>", "mismatched closing element"),
+            ("<function_calls><function_call><tool>&#0;</tool>", "invalid XML numeric entity"),
+            ("<function_calls><function_call><tool>&#xZZ;</tool>", "invalid XML numeric entity"),
+            ("<function_calls><function_call><tool>x</tool><args_json>{\"n\":}</args_json>", "invalid args_json"),
+            ("<function_calls><function_call><tool>x</tool><args_json>{</args_json>", "truncated JSON object"),
+            ("<function_calls><function_call><tool>x</tool><args_json><![CDATA[{\"x\":1}", "truncated XML"),
+            ("<function_calls><function_call><tool>&#12", "truncated XML"),
+        ];
+        for (body, expected) in cases {
+            let input = format!("{TRIGGER}{body}");
+            let error = parse_calls(&input, TRIGGER).unwrap_err();
+            assert!(error.contains(expected), "{input}: {error}");
+            let mut parser = StreamParser::new(TRIGGER);
+            for ch in input.chars() {
+                parser.feed(&ch.to_string());
+            }
+            assert_eq!(parser.finish().unwrap_err(), error, "{input}");
+            assert!(parser.feed("<function_calls/>").is_empty());
+            assert_eq!(parser.finish().unwrap_err(), error, "{input}");
+        }
+    }
 }

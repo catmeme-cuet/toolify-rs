@@ -127,9 +127,13 @@ async fn chat(
     let mut prepared = transform::prepare(&original, &state.config, &state.trigger).map_err(bad_request)?;
     prepared["model"] = json!(actual_model);
     let response = send_upstream(&state, &url, &key, &prepared).await?;
-    let tools = original["tools"].as_array().cloned().unwrap_or_default();
+    let tools = original["tools"].as_array().cloned().unwrap_or_else(|| {
+        original["functions"].as_array().map(|functions| functions.iter()
+            .map(|function| json!({"type":"function","function":function})).collect()).unwrap_or_default()
+    });
     if !streaming {
         let mut result = read_json(response).await?;
+        state.tokens.fill_usage(&mut result, &prepared["messages"], &model);
         if transform_enabled {
             result = convert_with_retry(&state, &url, &key, &prepared, result, &tools).await?;
         }
@@ -139,7 +143,8 @@ async fn chat(
     let buffered = transform_enabled && (!state.config.features.stream_tool_calls || state.config.features.enable_fc_error_retry);
     if buffered {
         // 错误重试模式必须先验证完整工具调用, 防止客户端收到无法撤回的参数片段.
-        let result = collect_stream(response, &model).await?;
+        let mut result = collect_stream(response, &model).await?;
+        state.tokens.fill_usage(&mut result, &prepared["messages"], &model);
         let mut result = convert_with_retry(&state, &url, &key, &prepared, result, &tools).await?;
         state.tokens.fill_usage(&mut result, &prepared["messages"], &model);
         let include_usage = original["stream_options"]["include_usage"].as_bool().unwrap_or(false);
