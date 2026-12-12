@@ -1,0 +1,52 @@
+version: 2.1
+jobs:
+  rust-release:
+    docker:
+      - image: rust:1.93.1-bookworm
+    resource_class: medium
+    environment:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: never
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - cargo-v1-linux-amd64-rust-1.93.1-{{ checksum "Cargo.lock" }}
+      - run:
+          name: Build release binary on CircleCI
+          no_output_timeout: 20m
+          command: |
+            set -eu
+            mkdir -p /tmp/toolify-artifacts
+            rustc -vV > /tmp/toolify-artifacts/toolchain.txt
+            cargo -V >> /tmp/toolify-artifacts/toolchain.txt
+            uname -a > /tmp/toolify-artifacts/runner.txt
+            nproc >> /tmp/toolify-artifacts/runner.txt
+            build_started=$(date +%s)
+            cargo build --release --locked --timings
+            printf 'wall_seconds=%s\n' "$(( $(date +%s) - build_started ))" > /tmp/toolify-artifacts/build-time.txt
+      - run:
+          name: Verify executable and package artifacts
+          command: |
+            set -eu
+            target/release/toolify-rs --version | tee /tmp/toolify-artifacts/version.txt
+            target/release/toolify-rs --config config.example.yaml --check-config
+            cp target/release/toolify-rs /tmp/toolify-artifacts/toolify-rs
+            cp LICENSE NOTICE config.example.yaml /tmp/toolify-artifacts/
+            cp target/cargo-timings/cargo-timing.html /tmp/toolify-artifacts/
+            git rev-parse HEAD > /tmp/toolify-artifacts/revision.txt
+            cd /tmp/toolify-artifacts
+            tar -czf toolify-rs-circleci-linux-amd64.tar.gz toolify-rs LICENSE NOTICE config.example.yaml
+            sha256sum toolify-rs toolify-rs-circleci-linux-amd64.tar.gz > SHA256SUMS
+      - save_cache:
+          key: cargo-v1-linux-amd64-rust-1.93.1-{{ checksum "Cargo.lock" }}
+          paths:
+            - /usr/local/cargo/registry
+            - /usr/local/cargo/git
+      - store_artifacts:
+          path: /tmp/toolify-artifacts
+          destination: toolify-rs-linux-amd64
+workflows:
+  circleci-build:
+    jobs:
+      - rust-release
